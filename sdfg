@@ -61,6 +61,10 @@ local Settings = {
     LKOrbitRange = 8,
     LKPredict = false,
     LKPredictStuds = 3.5,
+    AntiBotResolver = true,
+    AntiBotYDrop = 25,
+    AntiBotHoldMax = 1.4,
+    AntiBotReacquireBoost = 1.2,
     ESPColor = Color3.fromRGB(255, 70, 70),
     TracerColor = Color3.fromRGB(255, 220, 120),
 }
@@ -153,21 +157,22 @@ local function cancelCrazyTween()
     end
 end
 
--- orbit + radial in/out + lateral L/R; always face target
+-- original snap orbit + radial in/out + lateral + vertical bob; yaw locked to target
 local function crazyGoalFrom(base, hrp)
     local r = math.max(1, Settings.CrazyRadius or 12)
     local t = os.clock()
     crazyAngle = crazyAngle + 1.55
 
-    local radial = 0.45 + 0.55 * math.sin(t * 8.5)  -- stronger in/out
+    local radial = 0.45 + 0.55 * math.sin(t * 8.5)
     local rad = r * radial
     local lateral = math.sin(t * 11.0) * (r * 0.42)
+    local vertical = math.sin(t * 6.0) * (r * 0.35)
 
     local cosA = math.cos(crazyAngle)
     local sinA = math.sin(crazyAngle)
     local ox = cosA * rad + (-sinA) * lateral
     local oz = sinA * rad + (cosA) * lateral
-    local oy = Settings.AttackHeight or 0
+    local oy = (Settings.AttackHeight or 0) + vertical
     return base + Vector3.new(ox, oy, oz)
 end
 
@@ -175,7 +180,6 @@ local function applyCrazyTween(hrp, goal, lookAt)
     if not hrp or not hrp.Parent then return end
     cancelCrazyTween()
     local focus = lookAt or crazyFocus or (goal + Vector3.new(0, 0, -1))
-    -- look at target (flatten yaw so camera stays sane, still aims at them)
     local to = focus - goal
     local flat = Vector3.new(to.X, 0, to.Z)
     if flat.Magnitude < 0.05 then
@@ -185,7 +189,6 @@ local function applyCrazyTween(hrp, goal, lookAt)
     end
     local cf = CFrame.new(goal, goal + flat)
     local dist = (goal - hrp.Position).Magnitude
-    -- much faster snaps
     local dur = math.clamp(dist / 380, 0.02, 0.05)
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.AssemblyAngularVelocity = Vector3.zero
@@ -588,6 +591,113 @@ local multiTargetUserId = nil
 local multiSwapAt = 0
 local attackResetAt = 0
 local attackResetBusy = false
+local lkBoostUntil = 0
+
+-- ===================== AntiBot Resolver =====================
+-- counters reactive void-dodge antibots (void out on pressure, snap back to sidewalk)
+local antiBotTrack = {} -- [UserId] = { lastGround, voiding, voidSince, voidCount, lastSeen }
+
+local function antiBotGetFloorY()
+    local kill = Workspace.FallenPartsDestroyHeight
+    if typeof(kill) == "number" and kill == kill then
+        return kill + 8
+    end
+    return -200
+end
+
+local function antiBotIsVoiding(plr)
+    local t = antiBotTrack[plr.UserId]
+    return t and t.voiding == true
+end
+
+local function antiBotLastGround(plr)
+    local t = antiBotTrack[plr.UserId]
+    return t and t.lastGround or nil
+end
+
+local function antiBotMarkReacquire(plr)
+    local t = antiBotTrack[plr.UserId]
+    if not t then return end
+    t.voiding = false
+    t.reacquireUntil = os.clock() + (Settings.AntiBotReacquireBoost or 1.2)
+    lkBoostUntil = math.max(lkBoostUntil or 0, t.reacquireUntil)
+end
+
+local function antiBotUpdatePlayer(plr)
+    if not plr or plr == LP then return end
+    local char = plr.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local uid = plr.UserId
+    local t = antiBotTrack[uid]
+    if not t then
+        t = { lastGround = nil, voiding = false, voidSince = 0, voidCount = 0, lastSeen = 0, reacquireUntil = 0 }
+        antiBotTrack[uid] = t
+    end
+    if not hrp or not hum or hum.Health <= 0 then
+        if t.voiding and (os.clock() - t.voidSince) > (Settings.AntiBotHoldMax or 1.4) then
+            t.voiding = false
+        end
+        return
+    end
+    local pos = hrp.Position
+    local floorY = antiBotGetFloorY()
+    local yDrop = Settings.AntiBotYDrop or 25
+    local groundedY = t.lastGround and t.lastGround.Y or pos.Y
+    local dropped = pos.Y < (groundedY - yDrop) or pos.Y < floorY + 30
+    local speed = hrp.AssemblyLinearVelocity.Magnitude
+    -- hard void signal: deep Y drop or insane downward velocity while under map-ish
+    if dropped or (pos.Y < groundedY - 12 and hrp.AssemblyLinearVelocity.Y < -80) then
+        if not t.voiding then
+            t.voiding = true
+            t.voidSince = os.clock()
+            t.voidCount = (t.voidCount or 0) + 1
+        end
+        t.lastSeen = os.clock()
+        return
+    end
+    -- back above previous ground band = reappeared
+    if t.voiding then
+        if pos.Y > groundedY - 8 or (os.clock() - t.voidSince) > (Settings.AntiBotHoldMax or 1.4) then
+            antiBotMarkReacquire(plr)
+        end
+    end
+    -- update last grounded only when not voiding and roughly stable
+    if not t.voiding and hum.FloorMaterial ~= Enum.Material.Air and speed < 120 then
+        t.lastGround = pos
+    elseif not t.voiding and speed < 90 and pos.Y > floorY + 40 then
+        t.lastGround = pos
+    end
+    t.lastSeen = os.clock()
+end
+
+RunService.Heartbeat:Connect(function()
+    if not Settings.AntiBotResolver then return end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            antiBotUpdatePlayer(plr)
+        end
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(plr)
+    antiBotTrack[plr.UserId] = nil
+end)
+
+local function antiBotResolveGoal(plr, ehrp)
+    if not Settings.AntiBotResolver or not plr or not ehrp then
+        return ehrp.Position, false
+    end
+    local t = antiBotTrack[plr.UserId]
+    if t and t.voiding then
+        local g = t.lastGround or ehrp.Position
+        return g, true -- hold at last ground, do not chase void
+    end
+    if t and t.reacquireUntil and os.clock() < t.reacquireUntil then
+        return ehrp.Position, false -- live pos, boost already applied
+    end
+    return ehrp.Position, false
+end
 
 local function collectAttackTargets(hrp)
     local list = {}
@@ -719,16 +829,27 @@ local function startAttack()
             end
         end
         if targetHRP then
-            if Settings.CrazyAttack then
+            local tgtPlr = Players:GetPlayerFromCharacter(targetHRP.Parent)
+            local basePos, holding = antiBotResolveGoal(tgtPlr, targetHRP)
+            if holding then
+                -- antibot is voiding: park above last ground, do not dive after them
+                local waitPos = basePos + Vector3.new(0, Settings.AttackHeight, 0)
+                chaseStep(hrp, waitPos, dt, 40, 55, 70)
+            elseif Settings.CrazyAttack then
                 if os.clock() >= crazyNextAt then
-                    crazyFocus = targetHRP.Position
-                    local goal = crazyGoalFrom(targetHRP.Position, hrp)
-                    applyCrazyTween(hrp, goal, targetHRP.Position)
+                    crazyFocus = basePos
+                    local goal = crazyGoalFrom(basePos, hrp)
+                    applyCrazyTween(hrp, goal, basePos)
                     crazyNextAt = os.clock() + 0.04
                 end
             else
-                local above = targetHRP.Position + Vector3.new(0, Settings.AttackHeight, 0)
-                chaseStep(hrp, above, dt, 30, 38, 45)
+                local above = basePos + Vector3.new(0, Settings.AttackHeight, 0)
+                local t = tgtPlr and antiBotTrack[tgtPlr.UserId]
+                if t and t.reacquireUntil and os.clock() < t.reacquireUntil then
+                    chaseStep(hrp, above, dt, 80, 120, 160)
+                else
+                    chaseStep(hrp, above, dt, 30, 38, 45)
+                end
             end
         end
     end)
@@ -739,8 +860,6 @@ local function stopAttack()
     multiTargetUserId = nil
     cancelCrazyTween()
 end
-
-local lkBoostUntil = 0
 
 local function resolvePlayerQuery(key)
     if key == nil then return nil end
@@ -821,14 +940,26 @@ local function startLK()
         if ehum.Health <= 0 then return end
 
         local base = ehrp.Position
-        if Settings.LKPredict then
-            base = predictTargetPos(ehrp)
-        else
-            lkLastTargetPos = ehrp.Position
-            lkLastTargetTime = os.clock()
+        local holdingVoid = false
+        if Settings.AntiBotResolver then
+            local resolved, holding = antiBotResolveGoal(plr, ehrp)
+            base = resolved
+            holdingVoid = holding
+        end
+        if not holdingVoid then
+            if Settings.LKPredict then
+                base = predictTargetPos(ehrp)
+            else
+                lkLastTargetPos = ehrp.Position
+                lkLastTargetTime = os.clock()
+            end
         end
 
-        if Settings.CrazyAttack then
+        if holdingVoid then
+            -- stay at last sidewalk, wait for antibot to pop back
+            local goal = base + Vector3.new(0, Settings.AttackHeight, 0)
+            chaseStep(hrp, goal, dt, 40, 55, 70)
+        elseif Settings.CrazyAttack then
             if os.clock() >= crazyNextAt then
                 crazyFocus = base
                 local goal = crazyGoalFrom(base, hrp)
@@ -1124,9 +1255,9 @@ local function voidDive(opts)
         if not h or tick() - start > 0.7 then
             local failed = false
             if h then
-                -- if we never dropped far, treat as failed void
+                -- if we never dropped far, treat as failed void (10% less strict)
                 local drop = startY - h.Position.Y
-                if drop < 40 then
+                if drop < 34 then  -- 5% less strict than 36
                     failed = true
                 end
             else
@@ -1775,6 +1906,8 @@ addToggle(pages.combat, "crazy attack", "CrazyAttack", function(v)
     end
 end)
 addSlider(pages.combat, "crazy radius", "CrazyRadius", 4, 20)
+addToggle(pages.combat, "antibot resolver", "AntiBotResolver")
+addSlider(pages.combat, "void y drop", "AntiBotYDrop", 12, 60)
 
 addEquipChoice(pages.equip, "none", "None")
 addEquipChoice(pages.equip, "katana", "Katana")
